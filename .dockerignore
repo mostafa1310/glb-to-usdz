@@ -1,0 +1,26 @@
+# Version control & CI
+.git/
+.gitignore
+.github/
+
+# Dependencies & virtual environments
+venv/
+node_modules/
+python_packages/
+
+# Frontend (hosted separately on Firebase Hosting)
+public/
+
+# Development & test artifacts
+assets/
+*.usdz
+*.glb
+*.zip
+
+# Python cache
+*.pyc
+__pycache__/
+
+# Docker
+Dockerfile
+.dockerignore

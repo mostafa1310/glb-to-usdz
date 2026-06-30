@@ -1,0 +1,39 @@
+# Version control & CI
+.git/
+.gitignore
+.github/
+
+# Dependencies & virtual environments
+venv/
+node_modules/
+python_packages/
+
+# Frontend (hosted separately on Firebase Hosting)
+public/
+
+# Firebase config (not needed in container)
+.firebase/
+.firebaserc
+firebase.json
+firebase-debug.log*
+
+# Development & test artifacts
+assets/
+temp_test/
+chair_*/
+*.usdz
+*.glb
+*.zip
+test_box.glb
+test.sh
+temp_request.json
+deploy.md
+skills-lock.json
+.agents/
+
+# Python cache
+*.pyc
+__pycache__/
+
+# Docker
+.dockerignore
