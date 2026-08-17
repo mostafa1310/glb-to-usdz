@@ -1,0 +1,5 @@
+# Conversion core only -- no web framework. This is the whole Python dependency
+# set needed to copy `converter/` into another project.
+usd-core>=26.8
+numpy>=2.5.0
+pillow>=12.2.0

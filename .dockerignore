@@ -1,18 +1,25 @@
+# The Dockerfile is at deploy/Dockerfile, but the build context is the repo
+# root, because the image needs converter/ and server/.
+
 # Version control & CI
 .git/
 .gitignore
 .github/
 
-# Dependencies & virtual environments
+# Dependencies & virtual environments (installed inside the image instead)
 venv/
+.venv/
 node_modules/
+converter/node/node_modules/
 python_packages/
 
-# Frontend (hosted separately on Firebase Hosting)
-public/
+# Editor state
+.vscode/
+.idea/
 
-# Development & test artifacts
+# Development artifacts
 assets/
+temp_*
 *.usdz
 *.glb
 *.zip
@@ -21,6 +28,6 @@ assets/
 *.pyc
 __pycache__/
 
-# Docker
-Dockerfile
+# Docker (not needed at runtime)
+deploy/
 .dockerignore

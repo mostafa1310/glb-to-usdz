@@ -85,7 +85,7 @@ class iOS12LegacyModifier:
 
     def addSkelAnimToMesh(self, usdMesh, skeleton):
         if skeleton.usdSkelAnim is not None:
-            usdSkelBinding = UsdSkel.BindingAPI(usdMesh)
+            usdSkelBinding = usdUtils.makeSkelBindingAPI(usdMesh)
             usdSkelBinding.CreateAnimationSourceRel().AddTarget(skeleton.usdSkelAnim.GetPath())
 
 

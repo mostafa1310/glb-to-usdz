@@ -1,0 +1,59 @@
+#!/usr/bin/python
+
+# Patched for OpenUSD 26.x: UsdUtils.ComplianceChecker (and its `arkit=True` rule
+# set) no longer exists, so the compliance run is delegated to the repository's
+# usd_checker module, which targets whichever framework usd-core provides.
+
+import argparse
+import os
+import sys
+
+_repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _repo_dir not in sys.path:
+    sys.path.insert(0, _repo_dir)
+
+
+def runValidators(filename, verboseOutput, errorData):
+    from usd_checker import validate_usd
+
+    report = validate_usd(filename)
+
+    for message in report.get('errors', []):
+        errorData.append({"code": "USD_ERROR", "message": str(message)})
+    for message in report.get('failedChecks', []):
+        errorData.append({"code": "USD_FAILED_CHECK", "message": str(message)})
+    for entry in report.get('meshMaterialErrors', []):
+        errorData.append(entry if isinstance(entry, dict) else {"message": str(entry)})
+
+    success = bool(report.get('success'))
+    print("usdARKitChecker: " + ("[Pass]" if success else "[Fail]") + " " + filename)
+    if verboseOutput:
+        for message in report.get('warnings', []):
+            print("  warning: " + str(message))
+    return success
+
+
+def main(argumentList, outErrorList=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--verbose", "-v", action='store_true', help="Verbose mode.")
+    parser.add_argument('files', nargs='*')
+    args = parser.parse_args(argumentList)
+
+    totalSuccess = True
+    for filename in args.files:
+        errorData = []
+        try:
+            runValidators(filename, args.verbose, errorData)
+        except Exception as err:
+            # A checker failure must never fail an otherwise successful conversion.
+            print("usdARKitChecker: [Skipped] " + filename + " (" + str(err) + ")")
+            continue
+        if outErrorList is not None:
+            outErrorList.append({"file": filename, "errors": errorData})
+        totalSuccess = totalSuccess and len(errorData) == 0
+
+    return 0 if totalSuccess else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

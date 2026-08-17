@@ -12,12 +12,51 @@ class ConvertExit(Exception):
     pass
 
 
-def printError(message):
-    print('  \033[91m' + 'Error: ' + message + '\033[0m')
+# Diagnostics are collected in memory as well as printed, so the API layer can
+# report structured warnings per request instead of scraping coloured stdout.
+messages = []
+messagesDropped = [0]
+kMaxMessages = 500
 
 
-def printWarning(message):
-    print('  \033[93m' + 'Warning: ' + message + '\033[0m')
+def resetMessages():
+    del messages[:]
+    messagesDropped[0] = 0
+
+
+def getMessages():
+    return list(messages)
+
+
+def _record(severity, message, code=None):
+    if len(messages) >= kMaxMessages:
+        messagesDropped[0] += 1
+        return
+    entry = {'severity': severity, 'message': str(message)}
+    if code:
+        entry['code'] = code
+    messages.append(entry)
+
+
+def printError(message, code=None):
+    _record('ERROR', message, code)
+    print('  \033[91m' + 'Error: ' + str(message) + '\033[0m')
+
+
+def printWarning(message, code=None):
+    _record('WARNING', message, code)
+    print('  \033[93m' + 'Warning: ' + str(message) + '\033[0m')
+
+
+def makeSkelBindingAPI(usdGeomOrPrim):
+    """Apply (not just construct) UsdSkelBindingAPI.
+
+    Merely constructing UsdSkel.BindingAPI(prim) authors the skel:* properties
+    without adding the schema to apiSchemas, which modern USD flags as
+    'Found a UsdSkelBinding property, but no SkelBindingAPI applied'.
+    """
+    prim = usdGeomOrPrim.GetPrim() if hasattr(usdGeomOrPrim, 'GetPrim') else usdGeomOrPrim
+    return UsdSkel.BindingAPI.Apply(prim)
 
 
 def makeValidIdentifier(path):
@@ -107,6 +146,12 @@ def isWrapModeCorrect(mode):
     return False
 
 
+# Callers convert through temporary files, whose random names would otherwise
+# become the USD default prim name (visible in the AR Quick Look hierarchy).
+# usd_worker sets this to the model's real name before converting.
+preferredAssetName = ['']
+
+
 class Asset:
     materialsFolder = 'Materials'
     geomFolder = 'Geom'
@@ -114,8 +159,10 @@ class Asset:
 
     def __init__(self, usdPath, usdStage=None):
         fileName = os.path.basename(usdPath)
-        self.name = fileName[:fileName.find('.')]
-        self.name = makeValidIdentifier(self.name)
+        # note: find('.') returns -1 for extension-less names, which used to
+        # silently drop the last character of the asset name.
+        name = preferredAssetName[0] or fileName.split('.')[0] or fileName
+        self.name = makeValidIdentifier(name)
         self.usdPath = usdPath
         self.usdStage = usdStage
         self.defaultPrim = None
@@ -175,6 +222,11 @@ class Asset:
 
 
     def toTimeCode(self, time, extentTime=False):
+        # float() matters: key times come from numpy accessor data, and
+        # Usd.TimeCode() rejects numpy scalars ("did not match C++ signature"),
+        # which failed every animation whose keys did not land exactly on the
+        # derived frame grid.
+        time = float(time)
         if extentTime:
             self.extentTime(time)
         real = time * self.timeCodesPerSecond
@@ -583,7 +635,9 @@ class Skin:
 
 
     def remapIndex(self, index):
-        return self._toSkeletonIndices[str(index)]
+        # A malformed JOINTS_0 attribute can reference joints the skin does not
+        # declare; bind those vertices to the root joint instead of crashing.
+        return self._toSkeletonIndices.get(str(index), 0)
 
 
     # private:
@@ -619,7 +673,7 @@ class Skeleton:
 
 
     def getRoot(self):
-        return self.joints[0] # TODO: check if does exist
+        return self.joints[0] if self.joints else None
 
 
     def makeUsdSkeleton(self, usdStage, sdfPath, nodeManager):
@@ -654,7 +708,7 @@ class Skeleton:
         jointIndex = self.getJointIndex(joint)
         if jointIndex == -1:
             return
-        usdSkelBinding = UsdSkel.BindingAPI(usdMesh)
+        usdSkelBinding = makeSkelBindingAPI(usdMesh)
 
         usdSkelBinding.CreateJointIndicesPrimvar(True, 1).Set([jointIndex])
         usdSkelBinding.CreateJointWeightsPrimvar(True, 1).Set([1])
@@ -672,7 +726,7 @@ class Skeleton:
             printWarning('trying to assign Skeletal Animation before USD Skeleton has been created.')
             return
 
-        usdSkelBinding = UsdSkel.BindingAPI(self.usdSkeleton)
+        usdSkelBinding = makeSkelBindingAPI(self.usdSkeleton)
         usdSkelBinding.CreateAnimationSourceRel().AddTarget(usdSkelAnim.GetPath())
         self.usdSkelAnim = usdSkelAnim
 
@@ -772,7 +826,7 @@ class BlendShape:
 
         self.usdSkeleton = UsdSkel.Skeleton.Define(usdStage, sdfPath + '/Skeleton')
 
-        usdSkelBlendShapeBinding = UsdSkel.BindingAPI(usdGeom)
+        usdSkelBlendShapeBinding = makeSkelBindingAPI(usdGeom)
         usdSkelBlendShapeBinding.CreateSkeletonRel().AddTarget("Skeleton")
 
         return usdGeom
@@ -787,7 +841,7 @@ class BlendShape:
             printWarning('trying to assign Skeletal Animation before USD Skeleton has been created.')
             return
 
-        usdSkelBinding = UsdSkel.BindingAPI(self.usdSkeleton)
+        usdSkelBinding = makeSkelBindingAPI(self.usdSkeleton)
         usdSkelBinding.CreateAnimationSourceRel().AddTarget(usdSkelAnim.GetPath())
         self.usdSkelAnim = usdSkelAnim
 

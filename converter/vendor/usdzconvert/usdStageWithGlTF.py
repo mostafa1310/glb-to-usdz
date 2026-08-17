@@ -1,5 +1,7 @@
 from pxr import *
 
+import bisect
+import io
 import json
 import struct
 import os.path
@@ -18,6 +20,10 @@ except Exception as e:
 
 __all__ = ['usdStageWithGlTF']
 
+# Upper bound on animation time codes, so a crafted or badly exported clip cannot
+# expand into an unbounded number of USD samples.
+kMaxTimeCodes = 100000
+
 
 class glTFComponentType:
     BYTE = 5120
@@ -32,7 +38,7 @@ class glTFComponentType:
 
     def unpackFormat(self):
         return {
-            glTFComponentType.BYTE: numpy.uint8,
+            glTFComponentType.BYTE: numpy.int8, # signed, per glTF spec
             glTFComponentType.UNSIGNED_BYTE: numpy.uint8,
             glTFComponentType.SHORT: numpy.int16,
             glTFComponentType.UNSIGNED_SHORT: numpy.uint16,
@@ -49,7 +55,26 @@ class glTFComponentType:
             glTFComponentType.UNSIGNED_SHORT: 2,
             glTFComponentType.UNSIGNED_INT: 4,
             glTFComponentType.FLOAT: 4
-            } [self.type]        
+            } [self.type]
+
+
+    def isSupported(self):
+        return self.type in (
+            glTFComponentType.BYTE, glTFComponentType.UNSIGNED_BYTE,
+            glTFComponentType.SHORT, glTFComponentType.UNSIGNED_SHORT,
+            glTFComponentType.UNSIGNED_INT, glTFComponentType.FLOAT)
+
+
+    def normalizeDivisor(self):
+        # glTF spec: normalized integer accessors map to [0,1] or [-1,1]
+        return {
+            glTFComponentType.BYTE: 127.0,
+            glTFComponentType.UNSIGNED_BYTE: 255.0,
+            glTFComponentType.SHORT: 32767.0,
+            glTFComponentType.UNSIGNED_SHORT: 65535.0,
+            glTFComponentType.UNSIGNED_INT: 4294967295.0,
+            glTFComponentType.FLOAT: 1.0
+            } [self.type]
 
 
 class glFTTextureFilter: # TODO: support
@@ -85,6 +110,115 @@ class gltfPrimitiveMode:
     TRIANGLES = 4
     TRIANGLE_STRIP = 5
     TRIANGLE_FAN = 6
+
+
+def getImageSourceIndex(gltfTexture):
+    """Image index for a texture, including codec extensions.
+
+    EXT_texture_webp / KHR_texture_basisu / EXT_texture_avif carry their image in
+    the extension instead of the texture's `source`, which may be absent entirely.
+    """
+    if 'source' in gltfTexture:
+        return gltfTexture['source']
+    extensions = gltfTexture['extensions'] if 'extensions' in gltfTexture else {}
+    for extensionName in ('EXT_texture_webp', 'KHR_texture_basisu', 'EXT_texture_avif'):
+        extension = extensions.get(extensionName)
+        if isinstance(extension, dict) and 'source' in extension:
+            return extension['source']
+    return None
+
+
+def sniffImageFormat(content):
+    """Identify an image by its magic bytes rather than its declared mimeType."""
+    if len(content) < 12:
+        return ''
+    if content[:8] == b'\x89PNG\r\n\x1a\n':
+        return 'png'
+    if content[:3] == b'\xff\xd8\xff':
+        return 'jpg'
+    if content[:4] == b'RIFF' and content[8:12] == b'WEBP':
+        return 'webp'
+    if content[:12] == b'\xabKTX 20\xbb\r\n\x1a\n':
+        return 'ktx2'
+    if content[:12] == b'\xabKTX 11\xbb\r\n\x1a\n':
+        return 'ktx'
+    if content[:4] == b'sB\xa4\x00' or content[:2] == b'\x73\x42':
+        return 'basis'
+    if content[:6] in (b'GIF87a', b'GIF89a'):
+        return 'gif'
+    if content[:2] == b'BM':
+        return 'bmp'
+    if content[:4] in (b'II*\x00', b'MM\x00*'):
+        return 'tiff'
+    if content[4:12] in (b'ftypavif', b'ftypavis'):
+        return 'avif'
+    return ''
+
+
+def convertImageToPng(content, verbose=False):
+    """Decode with Pillow and re-encode as PNG. Returns None if undecodable."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            if image.mode not in ('RGB', 'RGBA', 'L', 'LA'):
+                image = image.convert('RGBA')
+            buffer = io.BytesIO()
+            image.save(buffer, format='PNG')
+            return buffer.getvalue()
+    except Exception as e:
+        if verbose:
+            usdUtils.printWarning('failed to decode texture: ' + str(e))
+        return None
+
+
+def transcodeKtx2ToPng(content, verbose=False):
+    """Transcode a KTX2/Basis payload using the KTX-Software `ktx` CLI.
+
+    Neither Pillow nor OpenUSD can read KTX2, so an external transcoder is
+    required; when it is missing the caller drops the texture with a warning.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    tool = shutil.which('ktx')
+    if tool is None:
+        return None
+
+    tempDir = tempfile.mkdtemp(prefix='ktx2png_')
+    srcPath = os.path.join(tempDir, 'texture.ktx2')
+    dstPath = os.path.join(tempDir, 'texture.png')
+    try:
+        with open(srcPath, 'wb') as handle:
+            handle.write(content)
+
+        # Basis-supercompressed payloads (ETC1S/UASTC) have to be transcoded to an
+        # uncompressed format before they can be written out as PNG; plain KTX2
+        # payloads are not transcodable and extract directly.
+        attempts = [
+            [tool, 'extract', '--transcode', 'rgba8', '--level', '0', srcPath, dstPath],
+            [tool, 'extract', '--level', '0', srcPath, dstPath],
+            [tool, 'extract', srcPath, dstPath],
+        ]
+        for command in attempts:
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.SubprocessError) as e:
+                if verbose:
+                    usdUtils.printWarning('ktx transcode failed to start: ' + str(e))
+                return None
+            if result.returncode == 0 and os.path.isfile(dstPath) and os.path.getsize(dstPath):
+                with open(dstPath, 'rb') as handle:
+                    return handle.read()
+            if verbose:
+                usdUtils.printWarning('ktx transcode failed: ' + (result.stderr or '').strip()[:200])
+        return None
+    finally:
+        import shutil as _shutil
+        _shutil.rmtree(tempDir, ignore_errors=True)
 
 
 def loadChunk(file, format):
@@ -182,24 +316,32 @@ def getTransformScale(gltfNode):
         return Gf.Vec3f(1, 1, 1) # TODO: support decomposition?
 
 
+def getSortedTimes(timeValueDic):
+    """Cache the sorted key times of a channel on the dict itself.
+
+    getInterpolatedValue() is called once per joint per time sample, so scanning
+    every key on each call made skeletal animation O(n^2) in the key count.
+    """
+    times = _sortedTimeCache.get(id(timeValueDic))
+    if times is None or len(times) != len(timeValueDic):
+        times = sorted(timeValueDic)
+        _sortedTimeCache[id(timeValueDic)] = times
+    return times
+
+
+_sortedTimeCache = {}
+
+
 def getInterpolatedValue(timeValueDic, time, isSlerp=False):
     if time in timeValueDic:
         return timeValueDic[time]
-    # find neighbor keys for time
-    # to get an interpolated value
-    lessMaxTime = -1
-    greaterMinTime = -1
-    for t in timeValueDic:
-        if t < time:
-            if lessMaxTime == -1:
-                lessMaxTime = t
-            elif lessMaxTime < t:
-                lessMaxTime = t
-        elif t > time:
-            if greaterMinTime == -1:
-                greaterMinTime = t
-            elif greaterMinTime > t:
-                greaterMinTime = t
+    # find neighbor keys for time to get an interpolated value
+    times = getSortedTimes(timeValueDic)
+    if not times:
+        return None
+    position = bisect.bisect_left(times, time)
+    lessMaxTime = times[position - 1] if position > 0 else -1
+    greaterMinTime = times[position] if position < len(times) else -1
 
     if lessMaxTime == -1:
         return timeValueDic[greaterMinTime]
@@ -364,34 +506,145 @@ class glTFNodeManager(usdUtils.NodeManager):
 
 class Accessor:
     def __init__(self, gltfData, accessorIdx):
-        gltfAccessor = gltfData.gltf['accessors'][accessorIdx]
-        accessorByteOffset = getInt(gltfAccessor, 'byteOffset')
+        try:
+            gltfAccessor = gltfData.gltf['accessors'][accessorIdx]
+        except (KeyError, IndexError, TypeError):
+            usdUtils.printError("accessor " + str(accessorIdx) + " does not exist.")
+            raise usdUtils.ConvertError()
+
         self.componentType = int(gltfAccessor['componentType'])
-        fmt = glTFComponentType(self.componentType).unpackFormat()
-
-        bufferViewIdx = gltfAccessor['bufferView']
-        bufferView = gltfData.gltf['bufferViews'][bufferViewIdx]
-        byteLength = bufferView['byteLength']
-        byteOffset = getInt(bufferView, 'byteOffset')
-        bufferIdx = bufferView['buffer']
-
-        fileContent = gltfData.buffers[bufferIdx]
-        offset = accessorByteOffset + byteOffset
+        if not glTFComponentType(self.componentType).isSupported():
+            usdUtils.printError('unsupported accessor component type: ' + str(self.componentType))
+            raise usdUtils.ConvertError()
 
         self.count = gltfAccessor['count']
         self.type = gltfAccessor['type']
         self.components = numOfComponents(self.type)
+        self.normalized = bool(gltfAccessor.get('normalized', False))
+        self.stride = 0
+
+        fmt = glTFComponentType(self.componentType).unpackFormat()
+        elementsSize = glTFComponentType(self.componentType).size() * self.components
+
+        if 'bufferView' in gltfAccessor:
+            self.data = self._readBufferView(gltfData, gltfAccessor, fmt, elementsSize)
+        else:
+            # Accessors without a bufferView are defined by the spec to read as
+            # zeroes; the values usually come from the sparse substitution below.
+            self.data = numpy.zeros(self.count * self.components, dtype=fmt)
+
+        if 'sparse' in gltfAccessor:
+            self.data = self._applySparse(gltfData, gltfAccessor['sparse'], fmt)
+
+
+    def _readBufferView(self, gltfData, gltfAccessor, fmt, elementsSize):
+        accessorByteOffset = getInt(gltfAccessor, 'byteOffset')
+        bufferViewIdx = gltfAccessor['bufferView']
+        try:
+            bufferView = gltfData.gltf['bufferViews'][bufferViewIdx]
+        except (KeyError, IndexError, TypeError):
+            usdUtils.printError("bufferView " + str(bufferViewIdx) + " does not exist.")
+            raise usdUtils.ConvertError()
+
+        if 'extensions' in bufferView and 'EXT_meshopt_compression' in bufferView['extensions']:
+            usdUtils.printError(
+                'EXT_meshopt_compression is not supported by the converter. '
+                'The model must be decompressed before conversion.')
+            raise usdUtils.ConvertError()
+
+        byteOffset = getInt(bufferView, 'byteOffset')
+        bufferIdx = bufferView['buffer']
+        if bufferIdx >= len(gltfData.buffers):
+            usdUtils.printError("buffer " + str(bufferIdx) + " is not loaded. "
+                                "External .bin buffers are not supported for GLB input.")
+            raise usdUtils.ConvertError()
+
+        fileContent = gltfData.buffers[bufferIdx]
+        offset = accessorByteOffset + byteOffset
 
         self.stride = getInt(bufferView, 'byteStride')
-        if self.stride != 0 and self.stride != glTFComponentType(self.componentType).size() * self.components:
-            elementsSize = glTFComponentType(self.componentType).size() * self.components
-            data = b''
-            for i in range(self.count):
-                start = offset + i * self.stride
-                data += fileContent[start : start + elementsSize]
-            self.data = numpy.frombuffer(data, fmt, self.count * self.components)
-        else:
-            self.data = numpy.frombuffer(fileContent, fmt, self.count * self.components, offset)
+        if self.stride != 0 and self.stride != elementsSize:
+            required = offset + (self.count - 1) * self.stride + elementsSize if self.count else 0
+            self._checkBounds(required, len(fileContent))
+            # Use list comprehension and join to avoid quadratic memory allocations (O(N^2))
+            chunks = [fileContent[offset + i * self.stride : offset + i * self.stride + elementsSize] for i in range(self.count)]
+            data = b''.join(chunks)
+            return numpy.frombuffer(data, fmt, self.count * self.components)
+
+        self._checkBounds(offset + self.count * elementsSize, len(fileContent))
+        return numpy.frombuffer(fileContent, fmt, self.count * self.components, offset)
+
+
+    def _checkBounds(self, required, available):
+        if required > available:
+            usdUtils.printError(
+                'accessor reads past the end of its buffer (' + str(required) +
+                ' bytes required, ' + str(available) + ' available). The file is '
+                'truncated or malformed.')
+            raise usdUtils.ConvertError()
+
+
+    def _applySparse(self, gltfData, sparse, fmt):
+        """Overwrite individual elements as described by a sparse accessor."""
+        try:
+            sparseCount = int(sparse['count'])
+            indicesInfo = sparse['indices']
+            valuesInfo = sparse['values']
+        except (KeyError, TypeError, ValueError):
+            usdUtils.printWarning('malformed sparse accessor was ignored.')
+            return self.data
+
+        if sparseCount <= 0:
+            return self.data
+
+        indexType = glTFComponentType(int(indicesInfo['componentType']))
+        indices = self._readRaw(gltfData, indicesInfo, indexType.unpackFormat(),
+                                sparseCount, 1, indexType.size())
+        values = self._readRaw(gltfData, valuesInfo, fmt, sparseCount, self.components,
+                               glTFComponentType(self.componentType).size())
+        if indices is None or values is None:
+            return self.data
+
+        data = numpy.array(self.data, dtype=fmt) # writable copy
+        for i in range(sparseCount):
+            target = int(indices[i])
+            if target < 0 or target >= self.count:
+                continue
+            for c in range(self.components):
+                data[target * self.components + c] = values[i * self.components + c]
+        return data
+
+
+    def _readRaw(self, gltfData, info, fmt, count, components, componentSize):
+        try:
+            bufferView = gltfData.gltf['bufferViews'][info['bufferView']]
+            fileContent = gltfData.buffers[bufferView['buffer']]
+        except (KeyError, IndexError, TypeError):
+            usdUtils.printWarning('sparse accessor references a missing bufferView.')
+            return None
+        offset = getInt(bufferView, 'byteOffset') + getInt(info, 'byteOffset')
+        if offset + count * components * componentSize > len(fileContent):
+            usdUtils.printWarning('sparse accessor reads past the end of its buffer.')
+            return None
+        return numpy.frombuffer(fileContent, fmt, count * components, offset)
+
+
+    def asFloat32(self):
+        """Values as float32, decoding normalized integer accessors per spec.
+
+        Quantized meshes (KHR_mesh_quantization) and normalized colours/weights
+        arrive as integers; USD attributes need floats.
+        """
+        if self.data.dtype == numpy.float32 and not self.normalized:
+            return self.data
+        data = self.data.astype(numpy.float32)
+        if self.normalized and self.data.dtype != numpy.float32:
+            divisor = glTFComponentType(self.componentType).normalizeDivisor()
+            data = data / divisor
+            if self.componentType in (glTFComponentType.BYTE, glTFComponentType.SHORT):
+                # signed values clamp at -1.0 per spec
+                data = numpy.maximum(data, -1.0)
+        return data
 
 
 
@@ -411,6 +664,7 @@ class glTFConverter:
         self.blendShapeByNode = {} # collect meshes with blend shapes to construct later 
         self._worldTransforms = {} # use self.getWorldTransform(nodeIdx)
         self._parents = {} # use self.getParent(nodeIdx)
+        self._visitedNodes = set() # cycle guard for processNode()
         self._loadFailed = False
         openParameters.metersPerUnit = 1
 
@@ -453,8 +707,15 @@ class glTFConverter:
 
     def checkGLTFVersion(self):
         if 'asset' in self.gltf and 'version' in self.gltf['asset']:
-            version = self.gltf['asset']['version']
-            if float(version) < 2.0 or float(version) >= 3.0:
+            version = str(self.gltf['asset']['version'])
+            try:
+                # exporters occasionally write "2.0.1"; only the major version matters
+                major = int(version.split('.')[0])
+            except (ValueError, IndexError):
+                usdUtils.printError("can't parse the glTF version '" + version + "'.")
+                self._loadFailed = True
+                return False
+            if major != 2:
                 usdUtils.printError('glTF 2.x is supported only. Version of glTF of input file is ' + version)
                 self._loadFailed = True
         else:
@@ -463,60 +724,147 @@ class glTFConverter:
         return not self._loadFailed
 
 
-    def _fillWorldTransforms(self, children, parentWorldTransform):
+    def getSceneNodes(self):
+        """Root nodes of the default scene.
+
+        Falls back to every node that has no parent, so assets without a `scenes`
+        array (legal in glTF 2.0) and nodes outside the default scene still convert.
+        """
+        nodes = self.gltf['nodes'] if 'nodes' in self.gltf else []
+        scenes = self.gltf['scenes'] if 'scenes' in self.gltf else None
+        if scenes:
+            sceneIdx = self.gltf['scene'] if 'scene' in self.gltf else 0
+            if not isinstance(sceneIdx, int) or sceneIdx < 0 or sceneIdx >= len(scenes):
+                usdUtils.printWarning('default scene index is out of range; using scene 0.')
+                sceneIdx = 0
+            roots = [idx for idx in scenes[sceneIdx].get('nodes', [])
+                     if isinstance(idx, int) and 0 <= idx < len(nodes)]
+            if roots:
+                return roots
+            usdUtils.printWarning('the default scene has no nodes; converting all root nodes.')
+
+        childNodes = set()
+        for gltfNode in nodes:
+            for childIdx in gltfNode.get('children', []):
+                childNodes.add(childIdx)
+        return [idx for idx in range(len(nodes)) if idx not in childNodes]
+
+
+    def _fillWorldTransforms(self, children, parentWorldTransform, visited):
         for nodeIdx in children:
+            if nodeIdx in visited: # guard against malformed cyclic hierarchies
+                continue
+            visited.add(nodeIdx)
             gltfNode = self.gltf['nodes'][nodeIdx]
             worldTransform =  getMatrixTransform(gltfNode) * parentWorldTransform
             self._worldTransforms[str(nodeIdx)] = worldTransform
             if 'children' in gltfNode:
-                self._fillWorldTransforms(gltfNode['children'], worldTransform)
+                self._fillWorldTransforms(gltfNode['children'], worldTransform, visited)
+
+
+    def _fillAllTransforms(self):
+        visited = set()
+        self._fillWorldTransforms(self.getSceneNodes(), Gf.Matrix4d(1), visited)
+        # Skin joints are frequently kept outside the scene graph; walk whatever
+        # is left so their transforms are still resolvable.
+        for nodeIdx in range(len(self.gltf['nodes']) if 'nodes' in self.gltf else 0):
+            if nodeIdx not in visited:
+                self._fillWorldTransforms([nodeIdx], Gf.Matrix4d(1), visited)
 
 
     def getWorldTransform(self, nodeIdx):
         if nodeIdx == -1:
             return Gf.Matrix4d(1)
         if not self._worldTransforms:
-            self._fillWorldTransforms(self.gltf['scenes'][0]['nodes'], Gf.Matrix4d(1))
-        return self._worldTransforms[str(nodeIdx)]
+            self._fillAllTransforms()
+        return self._worldTransforms.get(str(nodeIdx), Gf.Matrix4d(1))
 
 
-    def _fillParents(self, children, parentId):
+    def _fillParents(self, children, parentId, visited):
         for nodeIdx in children:
+            if nodeIdx in visited:
+                continue
+            visited.add(nodeIdx)
             gltfNode = self.gltf['nodes'][nodeIdx]
             self._parents[str(nodeIdx)] = parentId
             if 'children' in gltfNode:
-                self._fillParents(gltfNode['children'], nodeIdx)
+                self._fillParents(gltfNode['children'], nodeIdx, visited)
 
 
     def getParent(self, nodeIdx):
         if nodeIdx == -1:
             return -1
         if not self._parents:
-            self._fillParents(self.gltf['scenes'][0]['nodes'], -1)
-        return self._parents[str(nodeIdx)]
+            visited = set()
+            self._fillParents(self.getSceneNodes(), -1, visited)
+            for idx in range(len(self.gltf['nodes']) if 'nodes' in self.gltf else 0):
+                if idx not in visited:
+                    self._fillParents([idx], -1, visited)
+        return self._parents.get(str(nodeIdx), -1)
 
 
     def saveTexture(self, content, mimeType, textureIdx):
-        ext = '.png'
-        if mimeType == 'image/jpeg':
-            ext = '.jpg'
-        filename = 'texgen_' + str(textureIdx) + ext
-        
-        newfile = open(self.dstFolder + filename, 'wb')
-        newfile.write(content)
+        """Write an embedded image, converting anything AR Quick Look can't read.
+
+        Only .png and .jpg survive inside a usdz, so the real bytes are sniffed
+        rather than trusted: previously a WebP or KTX2 payload was written under a
+        .png name, producing a model whose textures silently failed to decode.
+        """
+        content = bytes(content)
+        imageFormat = sniffImageFormat(content)
+
+        if imageFormat == 'png':
+            return self._writeTextureFile(content, 'texgen_' + str(textureIdx) + '.png')
+        if imageFormat == 'jpg':
+            return self._writeTextureFile(content, 'texgen_' + str(textureIdx) + '.jpg')
+
+        if imageFormat == 'ktx2':
+            converted = transcodeKtx2ToPng(content, self.verbose)
+            if converted is not None:
+                return self._writeTextureFile(converted, 'texgen_' + str(textureIdx) + '.png')
+            usdUtils.printWarning(
+                'texture ' + str(textureIdx) + ' is a KTX2/Basis image and no KTX '
+                'transcoder is available; the texture was dropped.',
+                'TEXTURE_CODEC_UNSUPPORTED')
+            return ''
+
+        converted = convertImageToPng(content, self.verbose)
+        if converted is not None:
+            if imageFormat:
+                usdUtils.printWarning(
+                    'texture ' + str(textureIdx) + ' was converted from ' + imageFormat +
+                    ' to png for AR Quick Look compatibility.', 'TEXTURE_CONVERTED')
+            return self._writeTextureFile(converted, 'texgen_' + str(textureIdx) + '.png')
+
+        usdUtils.printWarning(
+            'texture ' + str(textureIdx) + ' is in an unsupported image format (' +
+            str(mimeType or imageFormat or 'unknown') + ') and was dropped.',
+            'TEXTURE_CODEC_UNSUPPORTED')
+        return ''
+
+
+    def _writeTextureFile(self, content, filename):
+        with open(self.dstFolder + filename, 'wb') as newfile:
+            newfile.write(content)
         return filename
 
 
     def saveTextureWithImage(self, image, textureIdx):
         bufferViewIdx = image['bufferView']
-        bufferView = self.gltf['bufferViews'][bufferViewIdx]
+        try:
+            bufferView = self.gltf['bufferViews'][bufferViewIdx]
+            buffer = self.buffers[bufferView['buffer']]
+        except (KeyError, IndexError, TypeError):
+            usdUtils.printWarning('image ' + str(textureIdx) + ' references a missing bufferView.')
+            return ''
         byteLength = bufferView['byteLength']
         byteOffset = getInt(bufferView, 'byteOffset')
-        bufferIdx = bufferView['buffer']
+        if byteOffset + byteLength > len(buffer):
+            usdUtils.printWarning('image ' + str(textureIdx) + ' reads past the end of its buffer.')
+            return ''
 
-        buffer = self.buffers[bufferIdx]
         content = numpy.frombuffer(buffer, numpy.uint8, byteLength, byteOffset)
-        return self.saveTexture(content, image['mimeType'], textureIdx)
+        return self.saveTexture(content, image.get('mimeType'), textureIdx)
 
 
     def processTexture(self, dict, type, inputName, channels, material, scaleFactor=None):
@@ -526,9 +874,23 @@ class glTFConverter:
         gltfMaterialMap = dict[type]
         textureIdx = gltfMaterialMap['index']
         texCoordSet = gltfMaterialMap['texCoord'] if 'texCoord' in gltfMaterialMap else 0
-        gltfTexture = self.gltf['textures'][textureIdx]
-        sourceIdx = gltfTexture['source']
-        image = self.gltf['images'][sourceIdx]
+        try:
+            gltfTexture = self.gltf['textures'][textureIdx]
+        except (KeyError, IndexError, TypeError):
+            usdUtils.printWarning('material references texture ' + str(textureIdx) +
+                                  ' which does not exist.')
+            return False
+
+        sourceIdx = getImageSourceIndex(gltfTexture)
+        if sourceIdx is None:
+            usdUtils.printWarning('texture ' + str(textureIdx) + ' has no image source.')
+            return False
+        try:
+            image = self.gltf['images'][sourceIdx]
+        except (KeyError, IndexError, TypeError):
+            usdUtils.printWarning('texture ' + str(textureIdx) + ' references image ' +
+                                  str(sourceIdx) + ' which does not exist.')
+            return False
 
 
         srcTextureFilename = '' # source texture filename on drive
@@ -567,9 +929,17 @@ class glTFConverter:
                         textureFilename = self.srcFolder + textureFilename
                 srcTextureFilename = self.srcFolder + srcTextureFilename
 
-        elif 'mimeType' in image and 'bufferView' in image:
+        elif 'bufferView' in image:
             textureFilename = self.saveTextureWithImage(image, textureIdx)
             srcTextureFilename = self.dstFolder + textureFilename
+        elif 'uri' in image:
+            # A GLB that points at a texture file next to it: nothing was uploaded
+            # alongside the model, so the texture cannot be resolved.
+            usdUtils.printWarning(
+                "texture file '" + str(image['uri']) + "' referenced by the model was "
+                'not found and the texture was dropped. Embed textures in the GLB or '
+                'upload a self-contained file.', 'TEXTURE_FILE_MISSING')
+            return False
 
         if textureFilename == '':
             return False
@@ -772,7 +1142,10 @@ class glTFConverter:
                 skeleton.makeUsdSkeleton(self.usdStage, self.asset.getGeomPath() + '/RootNodeSkel', self.nodeManager)
 
 
-    def _prepareBlendShape(self, nodeIdx):
+    def _prepareBlendShape(self, nodeIdx, visited):
+        if nodeIdx in visited:
+            return
+        visited.add(nodeIdx)
         gltfNode = self.gltf['nodes'][nodeIdx]
         if 'mesh' in gltfNode:
             meshIdx = gltfNode['mesh']
@@ -791,12 +1164,12 @@ class glTFConverter:
 
         if 'children' in gltfNode:
             for childNodeIdx in gltfNode['children']:
-                self._prepareBlendShape(childNodeIdx)
+                self._prepareBlendShape(childNodeIdx, visited)
 
 
     def prepareBlendShapes(self):
-        for childNodeIdx in self.gltf['scenes'][0]['nodes']:
-            self._prepareBlendShape(childNodeIdx)
+        for childNodeIdx in self.getSceneNodes():
+            self._prepareBlendShape(childNodeIdx, set())
 
 
     def findSkeletonForAnimation(self, gltfAnim):
@@ -824,22 +1197,52 @@ class glTFConverter:
         return None
 
 
+    def getSampler(self, gltfAnim, gltfChannel):
+        """Sampler for a channel, or None when the reference is malformed."""
+        samplers = gltfAnim['samplers'] if 'samplers' in gltfAnim else []
+        samplerIdx = gltfChannel['sampler'] if 'sampler' in gltfChannel else -1
+        if not isinstance(samplerIdx, int) or samplerIdx < 0 or samplerIdx >= len(samplers):
+            usdUtils.printWarning('animation channel references sampler ' + str(samplerIdx) +
+                                  ' which does not exist; the channel was skipped.')
+            return None
+        gltfSampler = samplers[samplerIdx]
+        if 'input' not in gltfSampler or 'output' not in gltfSampler:
+            usdUtils.printWarning('animation sampler is missing input or output; skipped.')
+            return None
+        return gltfSampler
+
+
     def prepareAnimations(self):
         if 'animations' not in self.gltf:
             return
         # find good FPS based on key time data
         minTimeInterval = 1.0 / 24 # default for USD
+        maxTime = 0.0
         epsilon = 0.01
         for gltfAnim in self.gltf['animations']:
             for gltfChannel in gltfAnim['channels']:
-                samplerIdx = gltfChannel['sampler']
-                gltfSampler = gltfAnim['samplers'][samplerIdx]
+                gltfSampler = self.getSampler(gltfAnim, gltfChannel)
+                if gltfSampler is None:
+                    continue
                 keyTimesAcc = Accessor(self, gltfSampler['input'])
+                if keyTimesAcc.count:
+                    maxTime = max(maxTime, float(keyTimesAcc.data[keyTimesAcc.count - 1]))
                 for el in range(keyTimesAcc.count-1):
                     timeInterval = keyTimesAcc.data[el+1] - keyTimesAcc.data[el]
                     if minTimeInterval > timeInterval and timeInterval > epsilon:
                         minTimeInterval = timeInterval
-        self.asset.setFPS(int(1.0 / minTimeInterval))
+        fps = int(1.0 / minTimeInterval)
+
+        # A dense sampler over a long clip can expand into millions of time codes;
+        # cap the rate so a single model cannot exhaust memory or the request budget.
+        if maxTime * fps > kMaxTimeCodes:
+            cappedFps = max(1, int(kMaxTimeCodes / max(maxTime, 1.0)))
+            usdUtils.printWarning(
+                'animation would need ' + str(int(maxTime * fps)) + ' time codes; '
+                'the sample rate was reduced from ' + str(fps) + ' to ' + str(cappedFps) + ' fps.',
+                'ANIMATION_RATE_CAPPED')
+            fps = cappedFps
+        self.asset.setFPS(fps)
 
 
     def getInterpolatedValues(self, interpolation, keyTimesAcc, keyValuesAcc, getValueFromData, timeSet=None, elementCount=1):
@@ -924,6 +1327,8 @@ class glTFConverter:
             # Fill animJoints
             for gltfChannel in gltfAnim['channels']:
                 gltfTarget = gltfChannel['target']
+                if 'node' not in gltfTarget:
+                    continue # channels without a target node are ignored by spec
                 strNodeIdx = str(gltfTarget['node'])
 
                 if skeleton.getJointIndex(strNodeIdx) == -1:
@@ -933,8 +1338,9 @@ class glTFConverter:
 
                 targetPath = gltfTarget['path']
 
-                samplerIdx = gltfChannel['sampler']
-                gltfSampler = gltfAnim['samplers'][samplerIdx]
+                gltfSampler = self.getSampler(gltfAnim, gltfChannel)
+                if gltfSampler is None:
+                    continue
                 interpolation = gltfSampler['interpolation'] if 'interpolation' in gltfSampler else 'LINEAR'
 
                 keyTimesAcc = Accessor(self, gltfSampler['input'])
@@ -1060,11 +1466,13 @@ class glTFConverter:
 
             for gltfChannel in gltfAnim['channels']:
                 gltfTarget = gltfChannel['target']
-                strNodeIdx = str(gltfTarget['node'])
+                if 'node' not in gltfTarget:
+                    continue
 
                 targetPath = gltfTarget['path']
-                samplerIdx = gltfChannel['sampler']
-                gltfSampler = gltfAnim['samplers'][samplerIdx]
+                gltfSampler = self.getSampler(gltfAnim, gltfChannel)
+                if gltfSampler is None:
+                    continue
                 interpolation = gltfSampler['interpolation'] if 'interpolation' in gltfSampler else 'LINEAR'
                 keyTimesAcc = Accessor(self, gltfSampler['input'])
                 keyValuesAcc = Accessor(self, gltfSampler['output'])
@@ -1083,8 +1491,17 @@ class glTFConverter:
         if 'extensions' in gltfPrimitive:
             extensions = gltfPrimitive['extensions']
             if 'KHR_draco_mesh_compression' in extensions:
-                usdUtils.printError("draco compression is not supported.")
+                usdUtils.printError(
+                    'KHR_draco_mesh_compression is not supported by the converter. '
+                    'The model must be decompressed before conversion.')
                 raise usdUtils.ConvertError()
+
+        attributes = gltfPrimitive['attributes'] if 'attributes' in gltfPrimitive else {}
+        if 'POSITION' not in attributes:
+            # Without points the prim would be an empty, invalid mesh.
+            usdUtils.printWarning('primitive at ' + path + ' has no POSITION attribute and was skipped.',
+                                  'PRIMITIVE_SKIPPED')
+            return None
 
         mode = gltfPrimitive['mode'] if 'mode' in gltfPrimitive else gltfPrimitiveMode.TRIANGLES
 
@@ -1123,10 +1540,10 @@ class glTFConverter:
 
         usdSkelBinding = None
         skin = None
-        if skinIdx != -1:
+        if skinIdx != -1 and skinIdx < len(self.skinning.skins):
             skin = self.skinning.skins[skinIdx]
             if skin.skeleton is not None:
-                usdSkelBinding = UsdSkel.BindingAPI(usdGeom)
+                usdSkelBinding = usdUtils.makeSkelBindingAPI(usdGeom)
                 differenceTransform = Gf.Matrix4d(1)
                 usdSkelBinding.CreateGeomBindTransformAttr(differenceTransform)
                 if skin.skeleton.usdSkeleton is not None:
@@ -1139,66 +1556,57 @@ class glTFConverter:
             if self.legacyModifier is not None:
                 self.legacyModifier.addSkelAnimToMesh(usdGeom, skeleton)
 
-        attributes = gltfPrimitive['attributes']
-
         for key in attributes:
             accessor = Accessor(self, attributes[key])
 
             if key == 'POSITION':
+                # Quantized (KHR_mesh_quantization) positions arrive as integers.
+                points = accessor.asFloat32()
                 if toDeindexPoints:
-                    points = deindexPoints(accessor.data, indices)
+                    points = deindexPoints(points, indices)
                     usdGeom.CreatePointsAttr(points)
                 else:
-                    usdGeom.CreatePointsAttr(accessor.data)
+                    usdGeom.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(points.reshape(-1, 3)))
                     if count == 0: # no indices
                         count = accessor.count
             elif key == 'NORMAL':
+                normals = accessor.asFloat32().reshape(-1, 3)
                 normalPrimvar = usdGeom.CreatePrimvar('normals', Sdf.ValueTypeNames.Normal3fArray, UsdGeom.Tokens.vertex)
-                normalPrimvar.Set(accessor.data)
+                normalPrimvar.Set(Vt.Vec3fArray.FromNumpy(normals))
             elif key == 'TANGENT':
                 pass
             elif key[0:8] == 'TEXCOORD':
-                if accessor.componentType != glTFComponentType.FLOAT:
-                    if self.verbose:
-                        print('Warnig: component type ' + accessor.componentType + ' is not supported for texture coordinates')
-                    break
                 # Y-component of texture coordinates should be flipped
-                newData = []
-                for el in range(accessor.count):
-                    newData.append((
-                        float(accessor.data[el * accessor.components]),
-                        float(1.0 - accessor.data[el * accessor.components + 1])))
+                uvData = accessor.asFloat32().reshape(-1, accessor.components)[:, 0:2].copy()
+                uvData[:, 1] = 1.0 - uvData[:, 1]
 
                 texCoordSet = key[9:]
                 primvarName = 'st' if texCoordSet == '0' else 'st' + texCoordSet
                 uvs = usdGeom.CreatePrimvar(primvarName, Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
-                uvs.Set(newData)
+                uvs.Set(Vt.Vec2fArray.FromNumpy(uvData))
             elif key == 'COLOR_0':
-                data = accessor.data
-                if accessor.type == 'VEC4':
-                    # displayColor for USD should have Color3Array type
-                    newData = []
-                    for el in range(accessor.count):
-                        newData.append((
-                            float(data[el * accessor.components]),
-                            float(data[el * accessor.components + 1]),
-                            float(data[el * accessor.components + 2])))
-                    data = newData
-                usdGeom.CreateDisplayColorPrimvar(UsdGeom.Tokens.vertex).Set(data)
+                # Vertex colours are commonly normalized ubyte/ushort in glTF and
+                # must be decoded to 0..1 floats before USD sees them.
+                data = accessor.asFloat32().reshape(-1, accessor.components)
+                usdGeom.CreateDisplayColorPrimvar(UsdGeom.Tokens.vertex).Set(
+                    Vt.Vec3fArray.FromNumpy(numpy.ascontiguousarray(data[:, 0:3])))
+                if accessor.components == 4:
+                    usdGeom.CreateDisplayOpacityPrimvar(UsdGeom.Tokens.vertex).Set(
+                        Vt.FloatArray.FromNumpy(numpy.ascontiguousarray(data[:, 3])))
             elif key =='JOINTS_0':
                 if usdSkelBinding != None:
-                    newData = [0] * accessor.count * accessor.components
-                    for i in range(accessor.count * accessor.components):
-                        newData[i] = skin.remapIndex(accessor.data[i])
+                    newData = [skin.remapIndex(index) for index in accessor.data]
                     usdSkelBinding.CreateJointIndicesPrimvar(False, accessor.components).Set(newData)
             elif key =='WEIGHTS_0':
                 if usdSkelBinding != None:
-                    # Normalize weights
-                    newData = Vt.FloatArray(list(map(float, accessor.data)))
+                    # Normalize weights (normalized ubyte/ushort weights are legal glTF)
+                    newData = Vt.FloatArray.FromNumpy(accessor.asFloat32())
                     UsdSkel.NormalizeWeights(newData, accessor.components)
                     usdSkelBinding.CreateJointWeightsPrimvar(False, accessor.components).Set(newData)
+            elif key.startswith('_'):
+                pass # application-specific attributes are ignored by design
             else:
-                usdUtils.printWarning("Unsupported primitive attribute: " + key)
+                usdUtils.printWarning("Unsupported primitive attribute: " + key, 'ATTRIBUTE_UNSUPPORTED')
 
         if (mode == gltfPrimitiveMode.TRIANGLES or 
             mode == gltfPrimitiveMode.TRIANGLE_STRIP or 
@@ -1240,11 +1648,17 @@ class glTFConverter:
         # bind material to mesh
         if 'material' in gltfPrimitive:
             materialIdx = gltfPrimitive['material']
-            UsdShade.MaterialBindingAPI(usdGeom.GetPrim()).Bind(self.usdMaterials[materialIdx])
+            if not isinstance(materialIdx, int) or materialIdx < 0 or materialIdx >= len(self.usdMaterials):
+                usdUtils.printWarning(
+                    'primitive at ' + path + ' references material ' + str(materialIdx) +
+                    ' which does not exist; the default material will be used.',
+                    'MATERIAL_MISSING')
+            else:
+                UsdShade.MaterialBindingAPI.Apply(usdGeom.GetPrim()).Bind(self.usdMaterials[materialIdx])
 
-            gltfMaterial = self.gltf['materials'][materialIdx]
-            if 'doubleSided' in gltfMaterial and gltfMaterial['doubleSided'] == True:
-                usdGeom.CreateDoubleSidedAttr(True)
+                gltfMaterial = self.gltf['materials'][materialIdx]
+                if 'doubleSided' in gltfMaterial and gltfMaterial['doubleSided'] == True:
+                    usdGeom.CreateDoubleSidedAttr(True)
 
         hasBlendShapes = True if 'targets' in gltfPrimitive else False
         if hasBlendShapes:
@@ -1338,6 +1752,14 @@ class glTFConverter:
 
 
     def processNode(self, nodeIdx, path, underSkeleton, indent):
+        if nodeIdx in self._visitedNodes:
+            # Cyclic 'children' references are malformed but do occur; without this
+            # guard the recursion runs until the interpreter stack overflows.
+            usdUtils.printWarning('node ' + str(nodeIdx) + ' is referenced more than once '
+                                  'in the hierarchy; the repeated branch was skipped.',
+                                  'NODE_CYCLE')
+            return
+        self._visitedNodes.add(nodeIdx)
         gltfNode = self.gltf['nodes'][nodeIdx]
 
         skeletonByJoint = self.skinning.findSkeletonByJoint(str(nodeIdx))
@@ -1427,8 +1849,9 @@ class glTFConverter:
 
                 targetPath = gltfTarget['path']
 
-                samplerIdx = gltfChannel['sampler']
-                gltfSampler = gltfAnim['samplers'][samplerIdx]
+                gltfSampler = self.getSampler(gltfAnim, gltfChannel)
+                if gltfSampler is None:
+                    continue
                 interpolation = gltfSampler['interpolation'] if 'interpolation' in gltfSampler else 'LINEAR'
                 keyTimesAcc = Accessor(self, gltfSampler['input'])
                 keyValuesAcc = Accessor(self, gltfSampler['output'])
@@ -1477,14 +1900,41 @@ class glTFConverter:
                     xformOp.Set(time = time, value = value)
 
 
+    def ensureSkeletonsExist(self):
+        """Create SkelRoots for skins whose joints are outside the scene graph.
+
+        Those joint nodes are never reached by processNode(), so their skeleton
+        would keep sdfPath == None and later fail when meshes bind to it.
+        """
+        for skeleton in self.skinning.skeletons:
+            if skeleton.sdfPath is not None:
+                continue
+            name = self.nodeManager.overrideGetName(skeleton.getRoot()) or 'Skeleton'
+            basePath = self.asset.getGeomPath() + '/' + name
+            path = basePath
+            suffix = 1
+            while self.usdStage.GetPrimAtPath(path):
+                path = basePath + '_' + str(suffix)
+                suffix += 1
+            skeleton.makeUsdSkeleton(self.usdStage, path, self.nodeManager)
+            usdUtils.printWarning('skin joints are not part of the scene graph; the '
+                                  'skeleton was created at ' + path + '.',
+                                  'SKELETON_OUTSIDE_SCENE')
+
+
     def processSkinnedMeshes(self):
         for strNodeIdx, skeleton in self.skeletonByNode.items():
             nodeIdx = int(strNodeIdx)
             gltfNode = self.gltf['nodes'][nodeIdx]
             if skeleton is None and 'skin' in gltfNode:
                 skinIdx = gltfNode['skin']
-                skin = self.skinning.skins[skinIdx]
-                skeleton = skin.skeleton
+                if skinIdx < len(self.skinning.skins):
+                    skeleton = self.skinning.skins[skinIdx].skeleton
+            if skeleton is None or skeleton.sdfPath is None:
+                usdUtils.printWarning('skinned mesh at node ' + strNodeIdx +
+                                      ' has no usable skeleton and was skipped.',
+                                      'SKINNED_MESH_SKIPPED')
+                continue
 
             name = getName(gltfNode, 'node_', nodeIdx)
             if name in self.nodeNames:
@@ -1523,7 +1973,8 @@ class glTFConverter:
         self.prepareSkinning()
         self.prepareBlendShapes()
         self.prepareAnimations()
-        self.processNodeChildren(self.gltf['scenes'][0]['nodes'], self.asset.getGeomPath(), None)
+        self.processNodeChildren(self.getSceneNodes(), self.asset.getGeomPath(), None)
+        self.ensureSkeletonsExist()
         self.processSkeletonAnimation()
         self.processBlendShapeAnimations()
         self.processSkinnedMeshes()

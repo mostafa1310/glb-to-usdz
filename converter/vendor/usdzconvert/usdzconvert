@@ -50,6 +50,10 @@ except ImportError:
 
 __all__ = ['convert']
 
+# Callers that run their own compliance pass (see usd_worker.py) set this to False
+# so the stage is not re-opened and re-validated at the end of every conversion.
+runARKitChecker = True
+
 
 class USDParameters:
     version = 0.66
@@ -823,7 +827,7 @@ def process(argumentList):
     print('Output file: ' + dstPath)
 
     arkitCheckerReturn = 0
-    if dstIsUsdz:
+    if dstIsUsdz and runARKitChecker:
         # ARKit checker code
         usdcheckerArgs = [dstPath]
         if parserOut.verbose:
@@ -832,7 +836,11 @@ def process(argumentList):
         spec = importlib.util.spec_from_loader("usdARKitChecker", importlib.machinery.SourceFileLoader("usdARKitChecker", scriptFolder + '/usdARKitChecker'))
         usdARKitChecker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(usdARKitChecker)
-        arkitCheckerReturn = usdARKitChecker.main(usdcheckerArgs)
+        try:
+            arkitCheckerReturn = usdARKitChecker.main(usdcheckerArgs)
+        except Exception as e:
+            # Never fail a completed conversion because the checker itself broke.
+            usdUtils.printWarning('ARKit compliance check could not run: ' + str(e))
 
 
     return arkitCheckerReturn

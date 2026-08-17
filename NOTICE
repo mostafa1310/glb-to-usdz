@@ -1,0 +1,35 @@
+glb-to-usdz
+Copyright (c) 2026 Mostafa Mohamad
+
+This product includes software developed by third parties, listed below. The
+project's own code is licensed under the MIT License (see LICENSE).
+
+--------------------------------------------------------------------------
+converter/vendor/usdzconvert/
+--------------------------------------------------------------------------
+
+Apple's `usdzconvert` toolchain, Copyright (c) 2018 Apple Inc., distributed
+under the MIT License. The full text is preserved verbatim at
+converter/vendor/usdzconvert/LICENSE.txt and applies to every file in that
+directory.
+
+These files have been modified. Changes are correctness fixes to glTF import
+and are marked with comments explaining their rationale; they include sparse
+accessor support, normalized/quantized integer accessors with buffer bounds
+checks, texture resolution through EXT_texture_webp and KHR_texture_basisu with
+magic-byte sniffing, applying UsdSkel.BindingAPI rather than only constructing
+it, and graceful degradation for node cycles, orphaned skin joints and dangling
+material indices.
+
+--------------------------------------------------------------------------
+Runtime dependencies (not redistributed here; installed via pip / npm)
+--------------------------------------------------------------------------
+
+OpenUSD (`usd-core`)          Apache License 2.0, Copyright Pixar
+NumPy                         BSD 3-Clause
+Pillow                        MIT-CMU
+Flask, Werkzeug               BSD 3-Clause
+glTF-Transform                MIT, Copyright Don McCurdy
+draco3d                       Apache License 2.0, Copyright Google
+meshoptimizer                 MIT, Copyright Arseny Kapoulkine
+KTX-Software (`ktx` CLI)      Apache License 2.0, Copyright The Khronos Group
